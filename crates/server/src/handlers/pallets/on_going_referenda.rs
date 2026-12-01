@@ -246,14 +246,13 @@ async fn fetch_ongoing_referenda(
                 None => continue,
             };
 
-            // Extract ongoing referendum info using the centralized function
-            if let Some((track, ongoing)) =
+            // Extract ongoing referendum info using the centralized function.
+            // Every track is reported: the response carries no track field, and filtering here
+            // made referenda on the treasury, tipper, admin and fellowship tracks unreachable.
+            if let Some((_track, ongoing)) =
                 referenda_queries::extract_ongoing_referendum(decoded, ref_id)
             {
-                // Filter to only include track 0 (Root) and track 1 (WhitelistedCaller)
-                if track == 0 || track == 1 {
-                    referenda.push(convert_to_referendum_info(ongoing, ss58_prefix));
-                }
+                referenda.push(convert_to_referendum_info(ongoing, ss58_prefix));
             }
         }
 
