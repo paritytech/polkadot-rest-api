@@ -162,6 +162,24 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn hex_is_reported_lowercase() {
+        let key = format!("0x{}", "AB".repeat(32));
+        let body = convert(
+            &key,
+            AccountConvertQueryParams {
+                scheme: Some("sr25519".to_string()),
+                prefix: Some(0),
+                public_key: true,
+            },
+        )
+        .await;
+
+        // The id is re-encoded from the decoded bytes rather than echoed, so it comes back
+        // lowercase. The rest of the API emits lowercase hex too.
+        assert_eq!(body["accountId"], format!("0x{}", "ab".repeat(32)));
+    }
+
+    #[tokio::test]
     async fn a_32_byte_key_is_reported_unchanged() {
         let key = format!("0x{}", "11".repeat(32));
         let body = convert(
