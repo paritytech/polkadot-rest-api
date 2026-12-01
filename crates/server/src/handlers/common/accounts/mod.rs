@@ -24,8 +24,8 @@ pub use staking_info::{
 };
 
 pub use staking_payouts::{
-    RawEraPayouts, RawEraPayoutsData, RawStakingPayouts, RawValidatorPayout, StakingPayoutsParams,
-    StakingPayoutsQueryError, query_staking_payouts,
+    RawEraPayouts, RawEraPayoutsData, RawStakingPayouts, RawValidatorPayout, RelayClientAtBlock,
+    StakingPayoutsParams, StakingPayoutsQueryError, query_staking_payouts,
 };
 
 pub use vesting_info::{

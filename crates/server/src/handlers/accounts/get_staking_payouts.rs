@@ -8,9 +8,9 @@ use super::utils::validate_and_parse_address;
 use crate::consts::get_migration_boundaries;
 use crate::extractors::JsonQuery;
 use crate::handlers::common::accounts::{
-    RawStakingPayouts, StakingPayoutsParams, query_staking_payouts,
+    RawStakingPayouts, RelayClientAtBlock, StakingPayoutsParams, query_staking_payouts,
 };
-use crate::state::AppState;
+use crate::state::{AppState, RelayChainError};
 use crate::utils::{self, fetch_block_timestamp, find_ah_blocks_in_rc_block};
 use axum::{
     Json,
@@ -92,7 +92,7 @@ pub async fn get_staking_payouts(
         &staking_params,
         state.chain_info.ss58_prefix,
         &state.chain_info.spec_name,
-        relay_at_block.as_ref(),
+        &relay_at_block,
     )
     .await?;
 
@@ -101,17 +101,28 @@ pub async fn get_staking_payouts(
     Ok(Json(response).into_response())
 }
 
-/// Create a relay chain client at a block just before the migration started.
-/// Returns None if no relay client is configured or no migration boundaries exist.
-async fn create_relay_client_for_migration(
-    state: &AppState,
-) -> Option<subxt::OnlineClientAtBlock<subxt::SubstrateConfig>> {
-    let boundaries = get_migration_boundaries(&state.chain_info.spec_name)?;
-    let relay_client = state.get_relay_chain_client().await.ok()?;
-    relay_client
+/// Resolve the relay chain client at a block just before the migration started.
+///
+/// The outcome is reported lazily by `query_staking_payouts` at the point of use,
+/// so requests that never touch pre-migration eras are unaffected by relay chain
+/// problems, and a configured-but-unreadable relay chain surfaces as a retryable
+/// error rather than a misleading "configure a relay chain URL" 400.
+async fn create_relay_client_for_migration(state: &AppState) -> RelayClientAtBlock {
+    let Some(boundaries) = get_migration_boundaries(&state.chain_info.spec_name) else {
+        return RelayClientAtBlock::NotNeeded;
+    };
+    let relay_client = match state.get_relay_chain_client().await {
+        Ok(client) => client,
+        Err(RelayChainError::NotConfigured) => return RelayClientAtBlock::NotConfigured,
+        Err(RelayChainError::ConnectionFailed(_)) => return RelayClientAtBlock::Unavailable,
+    };
+    match relay_client
         .at_block(boundaries.relay_migration_started_at as u64 - 1)
         .await
-        .ok()
+    {
+        Ok(client) => RelayClientAtBlock::Ready(client),
+        Err(_) => RelayClientAtBlock::Unavailable,
+    }
 }
 
 // ================================================================================================
@@ -198,7 +209,7 @@ async fn handle_use_rc_block(
             &staking_params,
             state.chain_info.ss58_prefix,
             &state.chain_info.spec_name,
-            relay_at_block.as_ref(),
+            &relay_at_block,
         )
         .await?;
 

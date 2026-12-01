@@ -8,7 +8,7 @@ use super::types::{
 use crate::extractors::JsonQuery;
 use crate::handlers::accounts::utils::validate_and_parse_address;
 use crate::handlers::common::accounts::{
-    RawStakingPayouts, StakingPayoutsParams, query_staking_payouts,
+    RawStakingPayouts, RelayClientAtBlock, StakingPayoutsParams, query_staking_payouts,
 };
 use crate::state::AppState;
 use crate::utils;
@@ -103,7 +103,7 @@ pub async fn get_staking_payouts(
         &staking_params,
         rc_ss58_prefix,
         &rc_spec_name,
-        None,
+        &RelayClientAtBlock::NotNeeded,
     )
     .await?;
 
