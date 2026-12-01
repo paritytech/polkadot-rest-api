@@ -10,7 +10,7 @@ use crate::extractors::JsonQuery;
 use crate::handlers::common::accounts::{
     RawStakingPayouts, StakingPayoutsParams, query_staking_payouts,
 };
-use crate::state::AppState;
+use crate::state::{AppState, RelayChainError};
 use crate::utils::{self, fetch_block_timestamp, find_ah_blocks_in_rc_block};
 use axum::{
     Json,
@@ -83,7 +83,7 @@ pub async fn get_staking_payouts(
     };
 
     // Create relay chain client for migration-aware era splitting
-    let relay_at_block = create_relay_client_for_migration(&state).await;
+    let relay_at_block = create_relay_client_for_migration(&state).await?;
 
     let raw_payouts = query_staking_payouts(
         &client_at_block,
@@ -102,16 +102,30 @@ pub async fn get_staking_payouts(
 }
 
 /// Create a relay chain client at a block just before the migration started.
-/// Returns None if no relay client is configured or no migration boundaries exist.
+///
+/// `Ok(None)` means there is genuinely nothing to do: the chain has no migration boundaries, or
+/// no relay chain is configured. A relay chain that is configured but could not be reached is an
+/// error instead. Treating that as absence computes the payouts as if no migration had happened,
+/// which under-reports them with a 200, exactly the failure #423 fixed elsewhere in this handler.
 async fn create_relay_client_for_migration(
     state: &AppState,
-) -> Option<subxt::OnlineClientAtBlock<subxt::SubstrateConfig>> {
-    let boundaries = get_migration_boundaries(&state.chain_info.spec_name)?;
-    let relay_client = state.get_relay_chain_client().await.ok()?;
-    relay_client
+) -> Result<Option<subxt::OnlineClientAtBlock<subxt::SubstrateConfig>>, AccountsError> {
+    let Some(boundaries) = get_migration_boundaries(&state.chain_info.spec_name) else {
+        return Ok(None);
+    };
+
+    let relay_client = match state.get_relay_chain_client().await {
+        Ok(client) => client,
+        Err(RelayChainError::NotConfigured) => return Ok(None),
+        Err(err) => return Err(err.into()),
+    };
+
+    let relay_at_block = relay_client
         .at_block(boundaries.relay_migration_started_at as u64 - 1)
         .await
-        .ok()
+        .map_err(|err| AccountsError::ClientAtBlockFailed(Box::new(err)))?;
+
+    Ok(Some(relay_at_block))
 }
 
 // ================================================================================================
@@ -181,7 +195,7 @@ async fn handle_use_rc_block(
     };
 
     // Create relay chain client for migration-aware era splitting
-    let relay_at_block = create_relay_client_for_migration(&state).await;
+    let relay_at_block = create_relay_client_for_migration(&state).await?;
 
     // Process each AH block
     let mut results = Vec::new();
