@@ -47,6 +47,43 @@ pub enum StakingPayoutsQueryError {
         "Relay chain connection is required to query pre-migration era data. Configure a relay chain URL via SAS_SUBSTRATE_MULTI_CHAIN_URL."
     )]
     RelayChainConnectionRequired,
+
+    #[error(
+        "Relay chain is configured but could not be read. Please retry, or check the relay chain URL via SAS_SUBSTRATE_MULTI_CHAIN_URL."
+    )]
+    RelayChainUnavailable,
+}
+
+/// Resolution outcome for the relay chain client used by migration-era queries.
+///
+/// `query_staking_payouts` only consults this when the requested era range reaches
+/// pre-migration eras, so handlers resolve it eagerly but report failures lazily at
+/// the point of use: a missing relay configuration stays a 400, while a configured
+/// but unreadable relay chain is a retryable 503.
+#[derive(Debug)]
+pub enum RelayClientAtBlock {
+    /// The chain has no migration boundaries, so a relay client is never needed.
+    NotNeeded,
+    /// Relay client resolved at the block just before the migration started.
+    Ready(OnlineClientAtBlock<SubstrateConfig>),
+    /// Migration boundaries exist but no relay chain is configured.
+    NotConfigured,
+    /// A relay chain is configured but its client could not be created or read.
+    Unavailable,
+}
+
+/// Select the relay client for pre-migration era queries, mapping each resolution
+/// outcome to the error the caller should report.
+fn relay_client_for_eras(
+    status: &RelayClientAtBlock,
+) -> Result<&OnlineClientAtBlock<SubstrateConfig>, StakingPayoutsQueryError> {
+    match status {
+        RelayClientAtBlock::Ready(client) => Ok(client),
+        RelayClientAtBlock::NotConfigured | RelayClientAtBlock::NotNeeded => {
+            Err(StakingPayoutsQueryError::RelayChainConnectionRequired)
+        }
+        RelayClientAtBlock::Unavailable => Err(StakingPayoutsQueryError::RelayChainUnavailable),
+    }
 }
 
 impl From<subxt::error::OnlineClientAtBlockError> for StakingPayoutsQueryError {
@@ -164,7 +201,7 @@ pub async fn query_staking_payouts(
     params: &StakingPayoutsParams,
     ss58_prefix: u16,
     spec_name: &str,
-    relay_client_at_block: Option<&OnlineClientAtBlock<SubstrateConfig>>,
+    relay_client: &RelayClientAtBlock,
 ) -> Result<RawStakingPayouts, StakingPayoutsQueryError> {
     // Check for known bad staking blocks
     if is_bad_staking_block(spec_name, block.number) {
@@ -234,8 +271,7 @@ pub async fn query_staking_payouts(
 
         // Process pre-migration eras from relay chain
         if has_pre_migration_eras {
-            let rc_client = relay_client_at_block
-                .ok_or(StakingPayoutsQueryError::RelayChainConnectionRequired)?;
+            let rc_client = relay_client_for_eras(relay_client)?;
 
             for era in start_era..=pre_migration_end {
                 let era_payout =
@@ -828,7 +864,50 @@ fn incentive_from_ratio(budget: u128, numerator: u128, denominator: u128) -> u12
 
 #[cfg(test)]
 mod tests {
-    use super::{incentive_from_ratio, incentive_numerator};
+    use super::{
+        RelayClientAtBlock, StakingPayoutsQueryError, incentive_from_ratio, incentive_numerator,
+        relay_client_for_eras,
+    };
+
+    // --- relay client resolution at the point of use (issue #453) ---
+
+    /// No relay chain configured keeps the existing 400-mapped error.
+    #[test]
+    fn relay_client_not_configured_requires_configuration() {
+        let err = relay_client_for_eras(&RelayClientAtBlock::NotConfigured)
+            .expect_err("NotConfigured must be an error");
+        assert!(matches!(
+            err,
+            StakingPayoutsQueryError::RelayChainConnectionRequired
+        ));
+    }
+
+    /// A configured but unreadable relay chain is a distinct, retryable failure.
+    #[test]
+    fn relay_client_unavailable_is_distinct_from_not_configured() {
+        let err = relay_client_for_eras(&RelayClientAtBlock::Unavailable)
+            .expect_err("Unavailable must be an error");
+        assert!(matches!(
+            err,
+            StakingPayoutsQueryError::RelayChainUnavailable
+        ));
+        assert_ne!(
+            err.to_string(),
+            StakingPayoutsQueryError::RelayChainConnectionRequired.to_string()
+        );
+    }
+
+    /// `NotNeeded` cannot occur when pre-migration eras exist, but must still fail
+    /// closed rather than panic if the invariant is ever violated.
+    #[test]
+    fn relay_client_not_needed_fails_closed() {
+        let err = relay_client_for_eras(&RelayClientAtBlock::NotNeeded)
+            .expect_err("NotNeeded must be an error");
+        assert!(matches!(
+            err,
+            StakingPayoutsQueryError::RelayChainConnectionRequired
+        ));
+    }
 
     // --- numerator selection (pins the weighted vs legacy branch wiring) ---
 

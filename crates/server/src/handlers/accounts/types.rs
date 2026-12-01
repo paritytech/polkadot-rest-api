@@ -261,6 +261,9 @@ pub enum AccountsError {
     #[error("Relay chain connection is required to query pre-migration era data")]
     RelayChainConnectionRequired,
 
+    #[error("Relay chain is configured but could not be read")]
+    RelayChainUnavailable,
+
     #[error("The address is not a stash account")]
     NotAStashAccount,
 
@@ -391,6 +394,7 @@ impl From<StakingPayoutsQueryError> for AccountsError {
             StakingPayoutsQueryError::RelayChainConnectionRequired => {
                 AccountsError::RelayChainConnectionRequired
             }
+            StakingPayoutsQueryError::RelayChainUnavailable => AccountsError::RelayChainUnavailable,
             other => AccountsError::StakingPayoutsQueryFailed(Box::new(other)),
         }
     }
@@ -463,6 +467,10 @@ impl IntoResponse for AccountsError {
                 (StatusCode::BAD_REQUEST, self.to_string())
             }
             AccountsError::RelayChain(RelayChainError::ConnectionFailed(_)) => {
+                (StatusCode::SERVICE_UNAVAILABLE, self.to_string())
+            }
+            // A configured relay chain that cannot be read is retryable: 503, not 400.
+            AccountsError::RelayChainUnavailable => {
                 (StatusCode::SERVICE_UNAVAILABLE, self.to_string())
             }
             AccountsError::BlockResolveFailed(inner) => (inner.status_code(), inner.to_string()),
@@ -1448,6 +1456,25 @@ mod tests {
             params.foreign_assets,
             vec!["{\"parents\":1}", "{\"parents\":2}"]
         );
+    }
+
+    // --- staking payouts relay chain status mapping (issue #453) ---
+
+    /// A configured but unreadable relay chain is retryable: 503.
+    #[test]
+    fn test_relay_chain_unavailable_maps_to_503() {
+        let err = AccountsError::from(StakingPayoutsQueryError::RelayChainUnavailable);
+        assert_eq!(
+            err.into_response().status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+    }
+
+    /// A missing relay chain configuration stays a client error: 400.
+    #[test]
+    fn test_relay_chain_connection_required_maps_to_400() {
+        let err = AccountsError::from(StakingPayoutsQueryError::RelayChainConnectionRequired);
+        assert_eq!(err.into_response().status(), StatusCode::BAD_REQUEST);
     }
 
     #[test]
