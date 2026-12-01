@@ -726,7 +726,8 @@ pub struct AccountConvertResponse {
     /// The SS58-encoded address
     pub address: String,
 
-    /// The original AccountId (hex)
+    /// The derived AccountId (hex). For an ECDSA public key this is the blake2_256 of the key,
+    /// which is what `address` encodes, not the key that was passed in.
     pub account_id: String,
 
     /// The cryptographic scheme used

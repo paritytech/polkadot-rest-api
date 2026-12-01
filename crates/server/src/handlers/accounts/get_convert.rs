@@ -103,7 +103,9 @@ pub async fn get_convert(
         ss58_prefix: prefix,
         network,
         address,
-        account_id: format!("0x{}", account_id_clean),
+        // The derived id, not the input. For an ECDSA public key these differ: the id is the
+        // blake2_256 of the key, and it is what `address` above encodes.
+        account_id: format!("0x{}", hex::encode(account_id_bytes)),
         scheme: scheme.to_string(),
         public_key: params.public_key,
     };
@@ -118,4 +120,79 @@ pub async fn get_convert(
 /// Check if a string is valid hexadecimal
 fn is_valid_hex(s: &str) -> bool {
     !s.is_empty() && s.chars().all(|c| c.is_ascii_hexdigit())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::to_bytes;
+
+    async fn convert(account_id: &str, params: AccountConvertQueryParams) -> serde_json::Value {
+        let response = get_convert(Path(account_id.to_string()), JsonQuery(params))
+            .await
+            .expect("convert should succeed");
+        let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    #[tokio::test]
+    async fn ecdsa_public_key_reports_the_derived_account_id() {
+        let pubkey = format!("0x02{}", "b3".repeat(32));
+        let body = convert(
+            &pubkey,
+            AccountConvertQueryParams {
+                scheme: Some("ecdsa".to_string()),
+                prefix: Some(0),
+                public_key: true,
+            },
+        )
+        .await;
+
+        // blake2_256 of the 33 byte key, which is what the address encodes. Reporting the input
+        // here instead gave a 33 byte "accountId" that disagreed with its own address.
+        let expected = "0x414b193e125bd32221a2e2ae32fb2400fd49db5d223992626acefcd92a59c972";
+        assert_eq!(body["accountId"], expected);
+        assert_eq!(
+            body["address"],
+            "12UcRSm7oWYMB859zqk2LCWa1nMv2wjpjtyXv9mtKFTto2is"
+        );
+
+        let decoded = hex::decode(&expected[2..]).unwrap();
+        assert_eq!(decoded.len(), 32, "an account id is 32 bytes");
+    }
+
+    #[tokio::test]
+    async fn hex_is_reported_lowercase() {
+        let key = format!("0x{}", "AB".repeat(32));
+        let body = convert(
+            &key,
+            AccountConvertQueryParams {
+                scheme: Some("sr25519".to_string()),
+                prefix: Some(0),
+                public_key: true,
+            },
+        )
+        .await;
+
+        // The id is re-encoded from the decoded bytes rather than echoed, so it comes back
+        // lowercase. The rest of the API emits lowercase hex too.
+        assert_eq!(body["accountId"], format!("0x{}", "ab".repeat(32)));
+    }
+
+    #[tokio::test]
+    async fn a_32_byte_key_is_reported_unchanged() {
+        let key = format!("0x{}", "11".repeat(32));
+        let body = convert(
+            &key,
+            AccountConvertQueryParams {
+                scheme: Some("sr25519".to_string()),
+                prefix: Some(0),
+                public_key: true,
+            },
+        )
+        .await;
+
+        // Nothing is derived for a key that is already 32 bytes, so the id is the input.
+        assert_eq!(body["accountId"], key);
+    }
 }
