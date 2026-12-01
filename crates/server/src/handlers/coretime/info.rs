@@ -351,6 +351,13 @@ fn calculate_current_core_price(block_number: u32, sale_info: &SaleInfoRecord) -
     let leadin_length = sale_info.leadin_length;
     let end_price = sale_info.end_price;
 
+    // A leadin of zero length is already over, and past the leadin the price is the end price.
+    // This also keeps the division below from panicking: saturating_div saturates on overflow,
+    // not on a zero divisor.
+    if leadin_length == 0 {
+        return end_price;
+    }
+
     let elapsed_time_since_sale_start = block_number.saturating_sub(sale_start);
     let capped_elapsed_time = match elapsed_time_since_sale_start.lt(&leadin_length) {
         true => elapsed_time_since_sale_start,
@@ -482,6 +489,33 @@ mod tests {
         // After leadin period, price should be end_price
         let price = calculate_current_core_price(1600, &sale_info);
         assert_eq!(price, 1_000_000_000_000);
+    }
+
+    #[test]
+    fn test_price_with_zero_leadin_length() {
+        let sale_info = SaleInfoRecord {
+            sale_start: 1000,
+            leadin_length: 0,
+            end_price: 1_000_000_000_000,
+            region_begin: 100,
+            region_end: 200,
+            cores_offered: 20,
+            cores_sold: 5,
+            first_core: 0,
+            sellout_price: None,
+        };
+
+        // A zero length leadin is already over, so the price is the end price rather than a
+        // division by zero. Checked on both sides of sale_start because the guard has to hold
+        // before the sale as well.
+        assert_eq!(
+            calculate_current_core_price(500, &sale_info),
+            1_000_000_000_000
+        );
+        assert_eq!(
+            calculate_current_core_price(1500, &sale_info),
+            1_000_000_000_000
+        );
     }
 
     #[test]
