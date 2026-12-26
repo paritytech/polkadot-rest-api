@@ -73,11 +73,15 @@ struct PerDispatchClassLength {
 }
 
 use super::{NodeNetworkResponse, NodeVersionResponse};
+use crate::utils::{ChargeAssetTxPayment, ChargeTransactionPayment, decode_extrinsic_info};
 
 #[derive(Debug, thiserror::Error)]
 pub enum FetchError {
     #[error("RPC call failed")]
     RpcFailed(#[source] subxt_rpcs::Error),
+
+    #[error("Failed to fetch runtime metadata: {0}")]
+    MetadataFetchFailed(String),
 
     #[error("Failed to decode metadata")]
     MetadataDecodeFailed(#[source] parity_scale_codec::Error),
@@ -94,14 +98,11 @@ pub enum TipExtractionError {
     #[error("Empty extrinsic")]
     Empty,
 
+    #[error("Failed to decode extrinsic: {0}")]
+    Decode(String),
+
     #[error("Malformed extrinsic: {0}")]
     Malformed(&'static str),
-
-    #[error("Unknown MultiAddress variant: 0x{0:02x}")]
-    UnknownAddressVariant(u8),
-
-    #[error("Unknown MultiSignature variant: 0x{0:02x}")]
-    UnknownSignatureVariant(u8),
 }
 
 // ============================================================================
@@ -277,6 +278,7 @@ pub async fn fetch_transaction_pool_simple(
 
 pub async fn fetch_transaction_pool_with_fees(
     rpc_client: &RpcClient,
+    client: &subxt::OnlineClient<SubstrateConfig>,
 ) -> Result<TransactionPoolResponse, FetchError> {
     let (extrinsics_result, latest_hash_result) = tokio::join!(
         rpc_client.request::<Vec<String>>("author_pendingExtrinsics", rpc_params![]),
@@ -284,7 +286,19 @@ pub async fn fetch_transaction_pool_with_fees(
     );
 
     let extrinsics = extrinsics_result.map_err(FetchError::RpcFailed)?;
+    if extrinsics.is_empty() {
+        return Ok(TransactionPoolResponse { pool: Vec::new() });
+    }
+
     let latest_hash = latest_hash_result.map_err(FetchError::RpcFailed)?;
+    let block_hash: subxt::utils::H256 = latest_hash
+        .parse()
+        .map_err(|e| FetchError::MetadataFetchFailed(format!("Invalid finalized hash: {e}")))?;
+    let metadata = client
+        .at_block(block_hash)
+        .await
+        .map_err(|e| FetchError::MetadataFetchFailed(e.to_string()))?
+        .metadata();
 
     let mut pool = Vec::new();
 
@@ -295,7 +309,7 @@ pub async fn fetch_transaction_pool_with_fees(
         let hash = format!("0x{}", hex::encode(hash_bytes));
 
         let encoded_length = extrinsic_bytes.len();
-        let tip = extract_tip_from_extrinsic_bytes(&extrinsic_bytes)?;
+        let tip = extract_tip_from_extrinsic_bytes(&extrinsic_bytes, &metadata)?;
 
         let fee_info = query_fee_info(rpc_client, &encoded_extrinsic, &latest_hash)
             .await
@@ -332,140 +346,53 @@ pub async fn fetch_transaction_pool_with_fees(
     Ok(TransactionPoolResponse { pool })
 }
 
-/// Extracts the tip from a SCALE-encoded signed extrinsic.
+/// Extracts the tip from a SCALE-encoded extrinsic using the runtime metadata.
 ///
-/// # Extrinsic Structure (signed, version 4)
-///
-/// ```text
-/// [ length (compact) | version | address | signature | era | nonce | tip | call_data ]
-///                      ^^^^^^^   ^^^^^^^   ^^^^^^^^^   ^^^   ^^^^^   ^^^
-///                      1 byte    varies    varies      1-2   compact compact
-/// ```
-///
-/// - **version**: High bit (0x80) indicates signed; low bits are version number
-/// - **address**: MultiAddress enum (AccountId32, Index, Raw, Address32, Address20)
-/// - **signature**: MultiSignature enum (Ed25519/Sr25519 = 64 bytes, Ecdsa = 65 bytes)
-/// - **era**: Mortal (2 bytes) or Immortal (1 byte)
-/// - **nonce**: Compact-encoded account nonce
-/// - **tip**: Compact-encoded u128 balance
+/// Decodes via [`decode_extrinsic_info`] so both v4 signed extrinsics and v5
+/// `General` extrinsics (whose extensions sit behind an explicit version byte
+/// with no top-level signature field) are handled identically.
 ///
 /// # Returns
 ///
-/// - `Ok(Some(tip))` as a decimal string for signed extrinsics
-/// - `Ok(None)` for unsigned extrinsics (no tip field exists)
-/// - `Err(...)` for malformed extrinsics or unknown variants
+/// - `Ok(Some(tip))` as a decimal string when the extrinsic carries a
+///   `ChargeTransactionPayment` or `ChargeAssetTxPayment` extension
+/// - `Ok(None)` for bare/unsigned extrinsics or extrinsics without a fee-payment extension
+/// - `Err(...)` for empty or undecodable extrinsics
 pub fn extract_tip_from_extrinsic_bytes(
     bytes: &[u8],
+    metadata: &subxt::Metadata,
 ) -> Result<Option<String>, TipExtractionError> {
-    use parity_scale_codec::Compact;
-    use sp_runtime::generic::Era;
-
     if bytes.is_empty() {
         return Err(TipExtractionError::Empty);
     }
 
-    // Skip the compact-encoded extrinsic length prefix
-    let mut cursor = bytes;
-    Compact::<u32>::decode(&mut cursor)
-        .map_err(|_| TipExtractionError::Malformed("invalid length prefix"))?;
+    let info = decode_extrinsic_info(bytes, metadata)
+        .map_err(|e| TipExtractionError::Decode(e.to_string()))?;
 
-    if cursor.is_empty() {
-        return Err(TipExtractionError::Malformed(
-            "truncated after length prefix",
-        ));
-    }
-
-    // Check the version byte: high bit indicates signed extrinsic
-    let version = cursor[0];
-    if version & 0b1000_0000 == 0 {
-        // Unsigned extrinsic - no tip field exists
+    let Some(extensions) = info.transaction_extension_payload() else {
         return Ok(None);
-    }
+    };
 
-    cursor = &cursor[1..];
-
-    // Skip the MultiAddress (sender)
-    let addr_variant = u8::decode(&mut cursor)
-        .map_err(|_| TipExtractionError::Malformed("missing address variant"))?;
-    match addr_variant {
-        0x00 => {
-            // AccountId (32 bytes)
-            if cursor.len() < 32 {
-                return Err(TipExtractionError::Malformed("truncated AccountId address"));
+    for ext in extensions.iter() {
+        let ext_bytes = &bytes[ext.range()];
+        match ext.name() {
+            "ChargeTransactionPayment" => {
+                let payment =
+                    ChargeTransactionPayment::decode(&mut &ext_bytes[..]).map_err(|_| {
+                        TipExtractionError::Malformed("invalid ChargeTransactionPayment")
+                    })?;
+                return Ok(Some(payment.0.to_string()));
             }
-            cursor = &cursor[32..];
-        }
-        0x01 => {
-            // Index (compact u32)
-            Compact::<u32>::decode(&mut cursor)
-                .map_err(|_| TipExtractionError::Malformed("invalid Index address"))?;
-        }
-        0x02 => {
-            // Raw (variable length bytes)
-            let Compact(len) = Compact::<u32>::decode(&mut cursor)
-                .map_err(|_| TipExtractionError::Malformed("invalid Raw address length"))?;
-            let len = len as usize;
-            if cursor.len() < len {
-                return Err(TipExtractionError::Malformed("truncated Raw address"));
+            "ChargeAssetTxPayment" => {
+                let payment = ChargeAssetTxPayment::decode(&mut &ext_bytes[..])
+                    .map_err(|_| TipExtractionError::Malformed("invalid ChargeAssetTxPayment"))?;
+                return Ok(Some(payment.tip.to_string()));
             }
-            cursor = &cursor[len..];
-        }
-        0x03 => {
-            // Address32 (32 bytes)
-            if cursor.len() < 32 {
-                return Err(TipExtractionError::Malformed("truncated Address32"));
-            }
-            cursor = &cursor[32..];
-        }
-        0x04 => {
-            // Address20 (20 bytes, e.g., Ethereum-style)
-            if cursor.len() < 20 {
-                return Err(TipExtractionError::Malformed("truncated Address20"));
-            }
-            cursor = &cursor[20..];
-        }
-        unknown => {
-            return Err(TipExtractionError::UnknownAddressVariant(unknown));
+            _ => {}
         }
     }
 
-    // Skip the MultiSignature
-    let sig_variant = u8::decode(&mut cursor)
-        .map_err(|_| TipExtractionError::Malformed("missing signature variant"))?;
-    match sig_variant {
-        0x00 | 0x01 => {
-            // Ed25519 or Sr25519 (64 bytes)
-            if cursor.len() < 64 {
-                return Err(TipExtractionError::Malformed(
-                    "truncated Ed25519/Sr25519 signature",
-                ));
-            }
-            cursor = &cursor[64..];
-        }
-        0x02 => {
-            // Ecdsa (65 bytes)
-            if cursor.len() < 65 {
-                return Err(TipExtractionError::Malformed("truncated Ecdsa signature"));
-            }
-            cursor = &cursor[65..];
-        }
-        unknown => {
-            return Err(TipExtractionError::UnknownSignatureVariant(unknown));
-        }
-    }
-
-    // Skip Era (mortal or immortal)
-    Era::decode(&mut cursor).map_err(|_| TipExtractionError::Malformed("invalid era"))?;
-
-    // Skip nonce (compact u32)
-    Compact::<u32>::decode(&mut cursor)
-        .map_err(|_| TipExtractionError::Malformed("invalid nonce"))?;
-
-    // Decode the tip (compact u128)
-    let Compact(tip) = Compact::<u128>::decode(&mut cursor)
-        .map_err(|_| TipExtractionError::Malformed("invalid tip"))?;
-
-    Ok(Some(tip.to_string()))
+    Ok(None)
 }
 
 async fn query_fee_info(
@@ -711,81 +638,108 @@ fn extract_operational_fee_multiplier(metadata: &RuntimeMetadataPrefixed) -> Opt
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_fixtures::ASSET_HUB_METADATA_V16;
     use parity_scale_codec::{Compact, Encode};
 
-    fn real_polkadot_extrinsic_tip_zero() -> String {
-        "0xed098400af3e1db41e95040f7630e64d1b3104235c08545e452b15fd70601881aa224b740048ceb5c1995db4427ba1322f48702cebe4b4564e03d660d6a713f25e48143be454875d56716def88a61283643fcb9a0aed7caccbfe285dfba8399b07bc448c063501740001070540000000966d74f8027e07b43717b6876d97544fe0d71facef06acc8382749ae944e00005fa73637062b".to_string()
+    /// Polkadot Asset Hub block 20487777, extrinsic #2: a V4 signed `Balances.transfer_allow_death`.
+    const V4_TRANSFER_ALLOW_DEATH: &str = "0x59028400bf2f813dcbe2d0f9cb7b9dc61e46b2bcae7b6783adf184516229c891bc5359f500e8c8525ab31ec292d3762a583a93f2ca5f7b451185dd2c5a491e80e1fabf05235f83656132074cb9e6be03d7b25a40bd70af0861edfe7961ccb7d8894d0729007925152b025a620200000a00007a3584265306b5f6a6bd158f57e490c0f32d1135301b2fc89d7d8f76362af69007008824bf68";
+
+    /// Polkadot Asset Hub block 20487777, extrinsic #3: a V4 signed `Balances.transfer_keep_alive`.
+    const V4_TRANSFER_KEEP_ALIVE: &str = "0x55028400dc0c5e6f6c8265265f0bb9bbfa5c46a2471c05152066ed925e450361ad229913003132c42127d205558668f484efeafe4edcc8b49197e1f3f408774c411abc541d167c4f365bc62462bc2a46ca5db6284bf55bb48713171f15903e55cf7c415d01580529130000000a03001d46ccb04c50f93bde3457fd8e1dcee7da4ae2b8719f6d1df89f25afd75557c90f00506d96f51401";
+
+    /// Polkadot Asset Hub block 20487777, extrinsic #1: a V5 `Bare` `Timestamp.set` inherent.
+    const V5_BARE_TIMESTAMP_SET: &str = "0x280503000b80e44f8ba001";
+
+    /// Polkadot Asset Hub block 20494727, extrinsic #2: a V5 `General` `Utility.forceBatch`.
+    const V5_GENERAL_FORCE_BATCH: &str = "0x5d0245010101e89a5ce385d8186d9649b75f8007ac4be2a27e01cd3451be557d00e653ccab55b6053c58faedd4e04b4fb85d59cba2139ad5426875785fdeb592349bd053aa834c2545283514c51c1b5aeac53e68694cbd5913c14044657db192a3e014d8df660000014607390500000028040459124a45b84757c48776f4c5d887e269e8e6c3f2fc55f75adf222662f129f9fa5b40f0080000";
+
+    fn asset_hub_metadata() -> subxt::Metadata {
+        let prefixed =
+            RuntimeMetadataPrefixed::decode(&mut &ASSET_HUB_METADATA_V16[..]).expect("valid v16");
+        subxt::Metadata::try_from(prefixed).expect("converts to subxt metadata")
     }
 
-    fn real_asset_hub_extrinsic_transfer() -> String {
-        "0x4902840004316d995f0adb06d918a1fc96077ebdfa93aab9ccf2a8525efd7bf0c1e2282700a24152685f52e4726466e80247d965bb3d349637fc8a1ea6f7cc1451ddec98b5bf30b6e8e31b31f0870ac46f07ccb559402a0fafe90b74127f28e8644281730c00d12b0000000a0000d61e33684a7a41d7233e89955316dbc875fef1428e4f16ec260617dc57de3972078064288004".to_string()
-    }
-
-    fn build_extrinsic_with_tip(tip: u128) -> String {
-        let mut body = vec![0x84];
-        body.push(0x00);
-        body.extend_from_slice(&[0x42u8; 32]);
-        body.push(0x01);
-        body.extend_from_slice(&[0xAAu8; 64]);
-        body.push(0x00);
-        Compact(1u32).encode_to(&mut body);
-        Compact(tip).encode_to(&mut body);
-        body.push(0x00);
-        body.push(0x00);
-
-        let mut extrinsic = Vec::new();
-        Compact(body.len() as u32).encode_to(&mut extrinsic);
-        extrinsic.extend(body);
-
-        format!("0x{}", hex::encode(&extrinsic))
+    fn decode_hex(s: &str) -> Vec<u8> {
+        hex::decode(s.trim_start_matches("0x")).expect("valid hex")
     }
 
     #[test]
     fn test_extract_tip_real_extrinsics() {
+        let metadata = asset_hub_metadata();
         let test_cases = [
-            ("Polkadot relay", real_polkadot_extrinsic_tip_zero(), "0"),
-            ("Asset Hub", real_asset_hub_extrinsic_transfer(), "0"),
+            (
+                "V4 transfer_allow_death",
+                V4_TRANSFER_ALLOW_DEATH,
+                Some("10000000"),
+            ),
+            ("V4 transfer_keep_alive", V4_TRANSFER_KEEP_ALIVE, Some("0")),
+            ("V5 General forceBatch", V5_GENERAL_FORCE_BATCH, Some("0")),
+            ("V5 Bare timestamp_set", V5_BARE_TIMESTAMP_SET, None),
         ];
 
         for (name, hex, expected_tip) in test_cases {
-            let bytes = hex::decode(hex.trim_start_matches("0x")).unwrap();
-            let tip = extract_tip_from_extrinsic_bytes(&bytes).expect("should parse");
-            assert_eq!(tip, Some(expected_tip.to_string()), "Failed for: {}", name);
+            let bytes = decode_hex(hex);
+            let tip = extract_tip_from_extrinsic_bytes(&bytes, &metadata).expect("should parse");
+            assert_eq!(tip.as_deref(), expected_tip, "Failed for: {name}");
         }
     }
 
     #[test]
-    fn test_extract_tip_synthetic_various_values() {
-        for expected_tip in [1u128, 100, 1000, 1_000_000, u64::MAX as u128, u128::MAX / 2] {
-            let extrinsic_hex = build_extrinsic_with_tip(expected_tip);
-            let extrinsic_bytes = hex::decode(extrinsic_hex.trim_start_matches("0x")).unwrap();
+    fn test_extract_tip_v5_general_with_nonzero_tip() {
+        let metadata = asset_hub_metadata();
+        let base_bytes = decode_hex(V5_GENERAL_FORCE_BATCH);
+        let info = decode_extrinsic_info(&base_bytes, &metadata).expect("base decodes");
+        let charge_ext = info
+            .transaction_extension_payload()
+            .expect("has extensions")
+            .iter()
+            .find(|ext| ext.name() == "ChargeAssetTxPayment")
+            .expect("has ChargeAssetTxPayment");
+        let charge_range = charge_ext.range();
 
-            let tip = extract_tip_from_extrinsic_bytes(&extrinsic_bytes).expect("should parse");
+        // Replace ChargeAssetTxPayment bytes (tip=0, asset_id=None) with each non-zero tip + None.
+        let mut inner_prefix = base_bytes[..charge_range.start].to_vec();
+        let mut len_cursor = &inner_prefix[..];
+        let Compact(_old_len) = Compact::<u32>::decode(&mut len_cursor).expect("len prefix");
+        let prefix_len = inner_prefix.len() - len_cursor.len();
+        inner_prefix = inner_prefix[prefix_len..].to_vec();
+        let suffix = &base_bytes[charge_range.end..];
+
+        for expected_tip in [1u128, 100, 1_000_000, u64::MAX as u128, u128::MAX / 2] {
+            let mut body = inner_prefix.clone();
+            Compact(expected_tip).encode_to(&mut body);
+            body.push(0x00); // asset_id: None
+            body.extend_from_slice(suffix);
+
+            let mut extrinsic = Vec::new();
+            Compact(body.len() as u32).encode_to(&mut extrinsic);
+            extrinsic.extend(body);
+
+            let tip = extract_tip_from_extrinsic_bytes(&extrinsic, &metadata)
+                .expect("should parse v5 General extrinsic");
             assert_eq!(
                 tip,
                 Some(expected_tip.to_string()),
-                "Failed for tip: {}",
-                expected_tip
+                "Failed for v5 General tip: {expected_tip}"
             );
         }
     }
 
     #[test]
     fn test_extract_tip_edge_cases() {
+        let metadata = asset_hub_metadata();
+
         assert!(matches!(
-            extract_tip_from_extrinsic_bytes(&[]),
+            extract_tip_from_extrinsic_bytes(&[], &metadata),
             Err(TipExtractionError::Empty)
         ));
 
         assert!(matches!(
-            extract_tip_from_extrinsic_bytes(&[0x00]),
-            Err(TipExtractionError::Malformed(_))
+            extract_tip_from_extrinsic_bytes(&[0x00], &metadata),
+            Err(TipExtractionError::Decode(_))
         ));
 
-        let body = vec![0x04, 0x00, 0x00];
-        let mut unsigned = Vec::new();
-        Compact(body.len() as u32).encode_to(&mut unsigned);
-        unsigned.extend(body);
-        assert_eq!(extract_tip_from_extrinsic_bytes(&unsigned), Ok(None));
+        let bare = decode_hex(V5_BARE_TIMESTAMP_SET);
+        assert_eq!(extract_tip_from_extrinsic_bytes(&bare, &metadata), Ok(None));
     }
 }
