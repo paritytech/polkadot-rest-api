@@ -12,9 +12,11 @@ use axum::{
     http::StatusCode,
     response::{IntoResponse, Response},
 };
+use parity_scale_codec::Encode;
 use polkadot_rest_api_config::ChainType;
 use serde::Deserialize;
 use serde_json::json;
+use sp_core::blake2_256;
 use subxt::error::OnlineClientAtBlockError;
 use thiserror::Error;
 
@@ -168,32 +170,37 @@ pub async fn get_blocks_head_header(
         return handle_use_rc_block(state, params).await;
     }
 
-    let client_at_block = if params.finalized {
-        state
-            .client
-            .at_current_block()
+    let (block_hash, block_number, header) = if params.finalized {
+        let client_at_block = retry_block_header_not_found(|| state.client.at_current_block())
             .await
-            .map_err(|e| GetBlockHeadHeaderError::ClientAtBlockFailed(Box::new(e)))?
+            .map_err(|e| GetBlockHeadHeaderError::ClientAtBlockFailed(Box::new(e)))?;
+
+        let header = client_at_block
+            .block_header()
+            .await
+            .map_err(GetBlockHeadHeaderError::BlockHeaderFailed)?;
+
+        (
+            format!("{:#x}", client_at_block.block_hash()),
+            client_at_block.block_number(),
+            header,
+        )
     } else {
-        let best_hash = state
+        let header = state
             .legacy_rpc
-            .chain_get_block_hash(None)
+            .chain_get_header(None)
             .await
             .map_err(GetBlockHeadHeaderError::HeaderFetchFailed)?
             .ok_or_else(|| {
-                GetBlockHeadHeaderError::HeaderFieldMissing("best block hash".to_string())
+                GetBlockHeadHeaderError::HeaderFieldMissing("best block header".to_string())
             })?;
 
-        state.client.at_block(best_hash).await?
+        (
+            format!("0x{}", hex::encode(blake2_256(&header.encode()))),
+            header.number,
+            header,
+        )
     };
-
-    let block_hash = format!("{:#x}", client_at_block.block_hash());
-    let block_number = client_at_block.block_number();
-
-    let header = client_at_block
-        .block_header()
-        .await
-        .map_err(GetBlockHeadHeaderError::BlockHeaderFailed)?;
 
     let parent_hash = format!("{:#x}", header.parent_hash);
     let state_root = format!("{:#x}", header.state_root);
@@ -219,6 +226,21 @@ pub async fn get_blocks_head_header(
     Ok(Json(response).into_response())
 }
 
+/// Retries an operation once when the node does not have the header of the
+/// resolved head block yet. This happens when the tip moves between resolving
+/// the head hash and fetching its header, or when the request lands on a
+/// lagging node behind a load balanced endpoint.
+async fn retry_block_header_not_found<T, F, Fut>(mut op: F) -> Result<T, OnlineClientAtBlockError>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<T, OnlineClientAtBlockError>>,
+{
+    match op().await {
+        Err(OnlineClientAtBlockError::BlockHeaderNotFound { .. }) => op().await,
+        result => result,
+    }
+}
+
 async fn handle_use_rc_block(
     state: AppState,
     params: BlockQueryParams,
@@ -232,8 +254,7 @@ async fn handle_use_rc_block(
     let relay_rpc = state.get_relay_chain_rpc().await?;
 
     let rc_client_at_block = if params.finalized {
-        relay_client
-            .at_current_block()
+        retry_block_header_not_found(|| relay_client.at_current_block())
             .await
             .map_err(|e| GetBlockHeadHeaderError::ClientAtBlockFailed(Box::new(e)))?
     } else {
@@ -245,7 +266,7 @@ async fn handle_use_rc_block(
                 GetBlockHeadHeaderError::HeaderFieldMissing("best block hash".to_string())
             })?;
 
-        relay_client.at_block(best_hash).await?
+        retry_block_header_not_found(|| relay_client.at_block(best_hash)).await?
     };
 
     let ah_blocks = find_ah_blocks_in_rc_block_at(&rc_client_at_block)
@@ -298,6 +319,137 @@ async fn handle_use_rc_block(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_fixtures::mock_rpc_client_builder;
+    use polkadot_rest_api_config::SidecarConfig;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use subxt_rpcs::LegacyRpcMethods;
+    use subxt_rpcs::client::mock_rpc_client::Json as MockJson;
+    use subxt_rpcs::client::{MockRpcClient, RpcClient};
+
+    const TEST_BLOCK_HASH: &str =
+        "0x1234567890123456789012345678901234567890123456789012345678901234";
+    const TEST_GENESIS_HASH: &str =
+        "0x0000000000000000000000000000000000000000000000000000000000000000";
+
+    async fn create_test_state_with_client(
+        rpc_client: Arc<RpcClient>,
+        legacy_rpc: Arc<crate::state::SubstrateLegacyRpc>,
+        client: subxt::OnlineClient<subxt::SubstrateConfig>,
+    ) -> AppState {
+        AppState {
+            config: SidecarConfig::default(),
+            client: Arc::new(client),
+            legacy_rpc,
+            rpc_client,
+            chain_info: crate::state::ChainInfo {
+                chain_type: ChainType::Relay,
+                spec_name: "test".to_string(),
+                spec_version: 1,
+                ss58_prefix: 42,
+            },
+            relay_client: Arc::new(tokio::sync::OnceCell::new()),
+            relay_rpc_client: Arc::new(tokio::sync::OnceCell::new()),
+            relay_chain_info: Arc::new(tokio::sync::OnceCell::new()),
+            fee_details_cache: Arc::new(crate::utils::QueryFeeDetailsCache::new()),
+            chain_configs: Arc::new(polkadot_rest_api_config::ChainConfigs::default()),
+            chain_config: Arc::new(polkadot_rest_api_config::Config::single_chain(
+                polkadot_rest_api_config::ChainConfig::default(),
+            )),
+            route_registry: crate::routes::RouteRegistry::new(),
+            relay_chain_rpc: Arc::new(tokio::sync::OnceCell::new()),
+        }
+    }
+
+    async fn create_test_state(mock_client: MockRpcClient) -> AppState {
+        let rpc_client = Arc::new(RpcClient::new(mock_client));
+        let legacy_rpc = Arc::new(LegacyRpcMethods::new((*rpc_client).clone()));
+        let client = subxt::OnlineClient::from_rpc_client((*rpc_client).clone())
+            .await
+            .expect("Failed to create test OnlineClient");
+        create_test_state_with_client(rpc_client, legacy_rpc, client).await
+    }
+
+    fn header_json(number: u64) -> serde_json::Value {
+        json!({
+            "number": format!("0x{:x}", number),
+            "parentHash": TEST_GENESIS_HASH,
+            "stateRoot": TEST_GENESIS_HASH,
+            "extrinsicsRoot": TEST_GENESIS_HASH,
+            "digest": { "logs": [] }
+        })
+    }
+
+    async fn response_json(result: Result<Response, GetBlockHeadHeaderError>) -> serde_json::Value {
+        let response = result.expect("head header request should succeed");
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        serde_json::from_slice(&body).unwrap()
+    }
+
+    #[tokio::test]
+    async fn test_head_header_retries_when_head_block_header_not_found() {
+        let fail_next = Arc::new(AtomicBool::new(false));
+        let flag = fail_next.clone();
+        let mock_client = mock_rpc_client_builder()
+            .method_handler("chain_getHeader", move |_params| {
+                let flag = flag.clone();
+                async move {
+                    if flag.swap(false, Ordering::SeqCst) {
+                        MockJson(serde_json::Value::Null)
+                    } else {
+                        MockJson(header_json(101))
+                    }
+                }
+            })
+            .build();
+
+        let rpc_client = Arc::new(RpcClient::new(mock_client));
+        let legacy_rpc = Arc::new(LegacyRpcMethods::new((*rpc_client).clone()));
+        let client = subxt::OnlineClient::from_rpc_client((*rpc_client).clone())
+            .await
+            .expect("Failed to create test OnlineClient");
+        let state = create_test_state_with_client(rpc_client, legacy_rpc, client).await;
+
+        fail_next.store(true, Ordering::SeqCst);
+
+        let params = BlockQueryParams {
+            finalized: true,
+            use_rc_block: false,
+        };
+        let json =
+            response_json(get_blocks_head_header(State(state), JsonQuery(params)).await).await;
+
+        assert_eq!(json["number"], "101");
+        assert_eq!(json["hash"], TEST_BLOCK_HASH);
+    }
+
+    #[tokio::test]
+    async fn test_head_header_not_finalized_hashes_the_returned_header() {
+        let header = header_json(102);
+        let mock_client = mock_rpc_client_builder()
+            .method_handler("chain_getHeader", move |_params| {
+                let header = header.clone();
+                async move { MockJson(header) }
+            })
+            .build();
+        let state = create_test_state(mock_client).await;
+
+        let params = BlockQueryParams {
+            finalized: false,
+            use_rc_block: false,
+        };
+        let json =
+            response_json(get_blocks_head_header(State(state), JsonQuery(params)).await).await;
+
+        let expected_hash = utils::compute_block_hash_from_header_json(&header_json(102))
+            .unwrap()
+            .to_string();
+        assert_eq!(json["number"], "102");
+        assert_eq!(json["hash"], expected_hash);
+    }
 
     #[test]
     fn test_block_query_params_rejects_unknown_fields() {
