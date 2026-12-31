@@ -71,11 +71,12 @@ pub async fn find_ah_blocks_in_rc_block_at(
     use sp_runtime::traits::BlakeTwo256;
     use sp_runtime::traits::Hash as HashT;
 
-    let events = rc_client_at_block
-        .events()
-        .fetch()
+    let events = super::fetch_events(rc_client_at_block)
         .await
-        .map_err(|e| RcBlockError::EventsFetchFailed(e.to_string()))?;
+        .map_err(|e| match e {
+            super::BlockEventsError::ExecutingRuntime(e) => RcBlockError::from(e),
+            e => RcBlockError::EventsFetchFailed(e.to_string()),
+        })?;
 
     let mut ah_blocks = Vec::new();
 

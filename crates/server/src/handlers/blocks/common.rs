@@ -506,15 +506,27 @@ pub async fn build_block_response_generic(
 
     let logs = convert_digest_items_to_logs(&header.digest.logs);
 
+    // The runtime that executed this block, which for a runtime upgrade is not the one
+    // at its own hash. It is a client at the parent, so fees are queried through it too.
+    let client_at_parent =
+        utils::client_at_executing_runtime(client_at_block, header.parent_hash).await?;
+    let executing_metadata = client_at_parent.metadata();
+
     let (author_id, extrinsics_result, events_result, finalized_result, canonical_hash_result) = tokio::join!(
         extract_author_with_prefix(client_at_block, &logs, ctx.ss58_prefix, block_number),
         extract_extrinsics_with_prefix(
             ctx.ss58_prefix,
             ctx.legacy_rpc,
             client_at_block,
-            block_number,
+            &executing_metadata,
+            block_number
         ),
-        fetch_block_events_with_prefix(ctx.ss58_prefix, client_at_block, block_number),
+        fetch_block_events_with_prefix(
+            ctx.ss58_prefix,
+            client_at_block,
+            &executing_metadata,
+            block_number
+        ),
         async {
             if include_finalized {
                 Some(
@@ -605,8 +617,7 @@ pub async fn build_block_response_generic(
             .collect();
 
         if !fee_indices.is_empty() {
-            let spec_version = client_at_block.spec_version();
-            let client_at_parent = ctx.client.at_block(header.parent_hash).await?;
+            let spec_version = client_at_parent.spec_version();
 
             let fee_futures: Vec<_> = fee_indices
                 .iter()
@@ -633,26 +644,24 @@ pub async fn build_block_response_generic(
     }
 
     if params.event_docs || params.extrinsic_docs || params.use_evm_format {
-        let metadata = client_at_block.metadata();
-
         if params.event_docs {
-            add_docs_to_events(&mut on_initialize.events, &metadata);
-            add_docs_to_events(&mut after_extrinsics.events, &metadata);
-            add_docs_to_events(&mut on_finalize.events, &metadata);
+            add_docs_to_events(&mut on_initialize.events, &executing_metadata);
+            add_docs_to_events(&mut after_extrinsics.events, &executing_metadata);
+            add_docs_to_events(&mut on_finalize.events, &executing_metadata);
 
             for extrinsic in extrinsics_with_events.iter_mut() {
-                add_docs_to_events(&mut extrinsic.events, &metadata);
+                add_docs_to_events(&mut extrinsic.events, &executing_metadata);
             }
         }
 
         if params.extrinsic_docs {
             for extrinsic in extrinsics_with_events.iter_mut() {
-                add_docs_to_extrinsic(extrinsic, &metadata);
+                add_docs_to_extrinsic(extrinsic, &executing_metadata);
             }
         }
 
         if params.use_evm_format {
-            super::evm_format::apply_evm_format(&mut extrinsics_with_events, &metadata);
+            super::evm_format::apply_evm_format(&mut extrinsics_with_events, &executing_metadata);
         }
     }
 

@@ -4,6 +4,7 @@
 pub mod block;
 pub mod capabilities;
 pub mod concurrency;
+pub mod executing_runtime;
 pub mod extrinsic;
 pub mod extrinsic_decode;
 pub mod fee;
@@ -18,6 +19,7 @@ pub use block::{
     resolve_block_with_rpc, resolve_client_at_block,
 };
 pub use concurrency::{DEFAULT_CONCURRENCY, run_with_concurrency, run_with_concurrency_collect};
+pub use executing_runtime::{BlockEventsError, client_at_executing_runtime, fetch_events};
 pub use extrinsic::{
     EraInfo, decode_era_from_bytes, extract_era_from_extrinsic_bytes, parse_era_info,
 };
