@@ -160,9 +160,7 @@ pub async fn fetch_para_inclusions_from_client(
     resolved_block: &utils::ResolvedBlock,
     para_id_filter: Option<u32>,
 ) -> Result<Response, ParaInclusionsError> {
-    let events = client_at_block
-        .events()
-        .fetch()
+    let events = utils::fetch_events(client_at_block)
         .await
         .map_err(|e| CommonBlockError::EventsDecodeFailed(e.to_string()))?;
 

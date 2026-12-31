@@ -18,6 +18,7 @@ use serde_json::{Value, json};
 use sp_core::crypto::{AccountId32, Ss58Codec};
 use sp_runtime::traits::BlakeTwo256;
 use sp_runtime::traits::Hash as HashT;
+use subxt::ArcMetadata;
 
 use super::super::common::BlockClient;
 use super::super::decode::{GetTypeName, JsonVisitor};
@@ -31,26 +32,37 @@ use super::super::types::{
 /// processing blocks from different chains (e.g., relay chain blocks).
 ///
 /// `legacy_rpc` must talk to the same chain as `client_at_block`; it is used to
-/// fetch the raw block body.
+/// fetch the raw block body. `executing_metadata` must be that of the runtime that
+/// executed the block, see [`crate::utils::client_at_executing_runtime`].
 pub async fn extract_extrinsics_with_prefix(
     ss58_prefix: u16,
     legacy_rpc: &SubstrateLegacyRpc,
     client_at_block: &BlockClient,
+    executing_metadata: &ArcMetadata,
     block_number: u64,
 ) -> Result<Vec<ExtrinsicInfo>, GetBlockError> {
-    extract_extrinsics_impl(ss58_prefix, legacy_rpc, client_at_block, block_number).await
+    extract_extrinsics_impl(
+        ss58_prefix,
+        legacy_rpc,
+        client_at_block,
+        executing_metadata,
+        block_number,
+    )
+    .await
 }
 
 /// Extract extrinsics from a block
 pub async fn extract_extrinsics(
     state: &AppState,
     client_at_block: &BlockClient,
+    executing_metadata: &ArcMetadata,
     block_number: u64,
 ) -> Result<Vec<ExtrinsicInfo>, GetBlockError> {
     extract_extrinsics_impl(
         state.chain_info.ss58_prefix,
         &state.legacy_rpc,
         client_at_block,
+        executing_metadata,
         block_number,
     )
     .await
@@ -61,11 +73,11 @@ async fn extract_extrinsics_impl(
     ss58_prefix: u16,
     legacy_rpc: &SubstrateLegacyRpc,
     client_at_block: &BlockClient,
+    executing_metadata: &ArcMetadata,
     block_number: u64,
 ) -> Result<Vec<ExtrinsicInfo>, GetBlockError> {
     // Get the type resolver from metadata for type-aware enum serialization
-    let metadata = client_at_block.metadata();
-    let resolver = metadata.types();
+    let resolver = executing_metadata.types();
 
     // We decode the block body ourselves via `DecodedExtrinsic` rather than using
     // `client_at_block.extrinsics()`, because subxt decodes V4 extrinsics against
@@ -97,7 +109,7 @@ async fn extract_extrinsics_impl(
     let mut result = Vec::with_capacity(body.len());
 
     for (extrinsic_index, extrinsic_bytes) in body.into_iter().enumerate() {
-        let info = match utils::decode_extrinsic_info(&extrinsic_bytes, &metadata) {
+        let info = match utils::decode_extrinsic_info(&extrinsic_bytes, executing_metadata) {
             Ok(info) => info,
             Err(e) => {
                 // Inherents can be tens of kilobytes, so cap what we print.
@@ -124,8 +136,12 @@ async fn extract_extrinsics_impl(
             }
         };
 
-        let extrinsic =
-            DecodedExtrinsic::new(extrinsic_index, extrinsic_bytes, info, metadata.clone());
+        let extrinsic = DecodedExtrinsic::new(
+            extrinsic_index,
+            extrinsic_bytes,
+            info,
+            executing_metadata.clone(),
+        );
 
         // Extract pallet and method name from the call, converting to lowerCamelCase
         let pallet_name = extrinsic.pallet_name().to_lower_camel_case();
@@ -537,7 +553,14 @@ mod tests {
             .await
             .expect("Failed at_current_block");
 
-        extract_extrinsics_with_prefix(0, &legacy_rpc, &at_block, TEST_BLOCK_NUMBER).await
+        extract_extrinsics_with_prefix(
+            0,
+            &legacy_rpc,
+            &at_block,
+            &at_block.metadata(),
+            TEST_BLOCK_NUMBER,
+        )
+        .await
     }
 
     /// Extract the extrinsics of the mocked block over the given mock client.
@@ -552,9 +575,15 @@ mod tests {
             .await
             .expect("Failed at_current_block");
 
-        extract_extrinsics_with_prefix(0, &legacy_rpc, &at_block, TEST_BLOCK_NUMBER)
-            .await
-            .expect("extraction should succeed")
+        extract_extrinsics_with_prefix(
+            0,
+            &legacy_rpc,
+            &at_block,
+            &at_block.metadata(),
+            TEST_BLOCK_NUMBER,
+        )
+        .await
+        .expect("extraction should succeed")
     }
 
     /// Regression test for #405: on a runtime exposing transaction extension

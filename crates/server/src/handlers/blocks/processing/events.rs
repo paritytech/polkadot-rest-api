@@ -14,7 +14,11 @@
 // See: https://github.com/polkadot-api/polkadot-rest-api/pull/XXX#discussion_rXXXXXXXXX
 
 use crate::state::AppState;
+use frame_decode::storage::{StorageTypeInfo, encode_storage_key_prefix};
+use scale_decode::visitor::decode_with_visitor;
 use serde_json::Value;
+use subxt::Metadata;
+use subxt::error::StorageError;
 
 use super::super::common::BlockClient;
 use super::super::decode::{
@@ -188,12 +192,22 @@ pub fn extract_class_from_event_data(event_data: &[Value], is_success: bool) -> 
 ///
 /// This version allows specifying the ss58_prefix explicitly, useful for
 /// processing blocks from different chains (e.g., relay chain blocks).
+///
+/// `executing_metadata` must be that of the runtime that executed the block, see
+/// [`crate::utils::client_at_executing_runtime`].
 pub async fn fetch_block_events_with_prefix(
     ss58_prefix: u16,
     client_at_block: &BlockClient,
+    executing_metadata: &Metadata,
     block_number: u64,
 ) -> Result<Vec<ParsedEvent>, GetBlockError> {
-    fetch_block_events_impl(ss58_prefix, client_at_block, block_number).await
+    fetch_block_events_impl(
+        ss58_prefix,
+        client_at_block,
+        executing_metadata,
+        block_number,
+    )
+    .await
 }
 
 /// Fetch and parse all events for a block using the client_at_block only
@@ -202,50 +216,77 @@ pub async fn fetch_block_events_with_prefix(
 /// It uses ss58_prefix 0 (Polkadot) as default.
 pub async fn fetch_block_events_with_client(
     client_at_block: &BlockClient,
+    executing_metadata: &Metadata,
     block_number: u64,
 ) -> Result<Vec<ParsedEvent>, GetBlockError> {
     // Use default Polkadot prefix - callers should use fetch_block_events_with_prefix
     // if they need a specific prefix
-    fetch_block_events_impl(0, client_at_block, block_number).await
+    fetch_block_events_impl(0, client_at_block, executing_metadata, block_number).await
 }
 
 /// Fetch and parse all events for a block
 pub async fn fetch_block_events(
     state: &AppState,
     client_at_block: &BlockClient,
+    executing_metadata: &Metadata,
     block_number: u64,
 ) -> Result<Vec<ParsedEvent>, GetBlockError> {
-    fetch_block_events_impl(state.chain_info.ss58_prefix, client_at_block, block_number).await
+    fetch_block_events_impl(
+        state.chain_info.ss58_prefix,
+        client_at_block,
+        executing_metadata,
+        block_number,
+    )
+    .await
 }
 
 /// Internal implementation for fetching block events
 async fn fetch_block_events_impl(
     ss58_prefix: u16,
     client_at_block: &BlockClient,
+    executing_metadata: &Metadata,
     block_number: u64,
 ) -> Result<Vec<ParsedEvent>, GetBlockError> {
-    // Get the type resolver from metadata for type-aware enum serialization
-    let metadata = client_at_block.metadata();
-    let resolver = metadata.types();
+    // The type resolver is also used for type-aware enum serialization
+    let resolver = executing_metadata.types();
 
-    // Use dynamic storage address for System::Events
-    let addr = subxt::dynamic::storage::<(), ()>("System", "Events");
-    let events_value = client_at_block.storage().fetch(addr, ()).await?;
+    // Fetch the bytes on their own: going through a typed storage address would decode
+    // them with the metadata at the block's own hash.
+    let events_type = executing_metadata
+        .storage_info("System", "Events")
+        .map_err(|e| {
+            tracing::warn!("No System.Events in the metadata for block {block_number}: {e}");
+            GetBlockError::StorageDecodeFailed(parity_scale_codec::Error::from(
+                "System.Events not found in metadata",
+            ))
+        })?
+        .value_id;
+    let key = encode_storage_key_prefix("System", "Events").to_vec();
+    let events_bytes = match client_at_block.storage().fetch_raw(key).await {
+        Ok(bytes) => bytes,
+        // Unset means no events, i.e. an empty vec.
+        Err(StorageError::NoValueFound) => vec![0],
+        Err(e) => return Err(e.into()),
+    };
 
     // Decode events once using the visitor pattern which provides all needed data:
     // phase, pallet_name, event_name, and typed fields
-    let events_with_types = events_value
-        .visit(EventsVisitor::new(resolver))
-        .map_err(|e| {
-            tracing::warn!(
-                "Failed to decode events for block {}: {:?}",
-                block_number,
-                e
-            );
-            GetBlockError::StorageDecodeFailed(parity_scale_codec::Error::from(
-                "Failed to decode events",
-            ))
-        })?;
+    let events_with_types = decode_with_visitor(
+        &mut &events_bytes[..],
+        events_type,
+        resolver,
+        EventsVisitor::new(resolver),
+    )
+    .map_err(|e| {
+        tracing::warn!(
+            "Failed to decode events for block {}: {:?}",
+            block_number,
+            e
+        );
+        GetBlockError::StorageDecodeFailed(parity_scale_codec::Error::from(
+            "Failed to decode events",
+        ))
+    })?;
 
     let mut parsed_events = Vec::with_capacity(events_with_types.len());
 

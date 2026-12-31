@@ -166,9 +166,15 @@ async fn build_extrinsic_response(
         .await
         .map_err(GetBlockError::BlockHeaderFailed)?;
 
+    // The runtime that executed this block, which for a runtime upgrade is not the one
+    // at its own hash. It is a client at the parent, so fees are queried through it too.
+    let client_at_parent =
+        utils::client_at_executing_runtime(client_at_block, header.parent_hash).await?;
+    let executing_metadata = client_at_parent.metadata();
+
     let (extrinsics_result, events_result) = tokio::join!(
-        extract_extrinsics(state, client_at_block, block_number),
-        fetch_block_events(state, client_at_block, block_number),
+        extract_extrinsics(state, client_at_block, &executing_metadata, block_number),
+        fetch_block_events(state, client_at_block, &executing_metadata, block_number),
     );
 
     let extrinsics = extrinsics_result?;
@@ -197,8 +203,7 @@ async fn build_extrinsic_response(
         .ok_or(GetBlockError::ExtrinsicIndexNotFound)?;
 
     if !params.no_fees && extrinsic.signature.is_some() && extrinsic.pays_fee == Some(true) {
-        let spec_version = client_at_block.spec_version();
-        let client_at_parent = state.client.at_block(header.parent_hash).await?;
+        let spec_version = client_at_parent.spec_version();
 
         let fee_info = extract_fee_info_for_extrinsic(
             state,
@@ -215,19 +220,17 @@ async fn build_extrinsic_response(
     }
 
     if params.event_docs || params.extrinsic_docs || params.use_evm_format {
-        let metadata = client_at_block.metadata();
-
         if params.event_docs {
-            add_docs_to_events(&mut extrinsic.events, &metadata);
+            add_docs_to_events(&mut extrinsic.events, &executing_metadata);
         }
 
         if params.extrinsic_docs {
-            add_docs_to_extrinsic(&mut extrinsic, &metadata);
+            add_docs_to_extrinsic(&mut extrinsic, &executing_metadata);
         }
 
         if params.use_evm_format {
             let mut extrinsics_vec = vec![extrinsic];
-            super::evm_format::apply_evm_format(&mut extrinsics_vec, &metadata);
+            super::evm_format::apply_evm_format(&mut extrinsics_vec, &executing_metadata);
             extrinsic = extrinsics_vec.into_iter().next().unwrap();
         }
     }

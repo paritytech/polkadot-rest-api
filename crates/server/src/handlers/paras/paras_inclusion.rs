@@ -227,11 +227,20 @@ async fn extract_relay_parent_number(
 
     let client_at_block = state.client.at_block(block_hash_h256).await?;
 
-    let extrinsics = client_at_block
-        .extrinsics()
-        .fetch()
+    let header = client_at_block
+        .block_header()
         .await
         .map_err(|e| ParasInclusionError::DecodeFailed(e.to_string()))?;
+    let executing =
+        utils::client_at_executing_runtime(&client_at_block, header.parent_hash).await?;
+
+    let body = utils::fetch_block_body(&state.legacy_rpc, block_hash_h256)
+        .await
+        .map_err(|e| ParasInclusionError::DecodeFailed(e.to_string()))?
+        .ok_or_else(|| {
+            ParasInclusionError::DecodeFailed(format!("node has no body for block {block_hash}"))
+        })?;
+    let extrinsics = executing.extrinsics().from_bytes(body).await;
 
     for ext_result in extrinsics.iter() {
         let ext = match ext_result {
@@ -244,7 +253,7 @@ async fn extract_relay_parent_number(
 
         if ext.pallet_name() == "ParachainSystem" && ext.call_name() == "set_validation_data" {
             // Use visitor pattern to extract relay_parent_number from metadata type registry
-            let metadata = client_at_block.metadata_ref();
+            let metadata = executing.metadata_ref();
             let types = metadata.types();
 
             for field in ext.iter_call_data_fields() {
@@ -315,8 +324,7 @@ async fn check_block_for_inclusion(
     // Get client at this block
     let client_at_block = relay_client.at_block(block_num).await.ok()?;
 
-    // Fetch events using subxt's proper events API
-    let events = client_at_block.events().fetch().await.ok()?;
+    let events = utils::fetch_events(&client_at_block).await.ok()?;
 
     // Iterate through events looking for ParaInclusion::CandidateIncluded
     for event_result in events.iter() {

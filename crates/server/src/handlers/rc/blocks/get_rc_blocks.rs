@@ -16,6 +16,7 @@ use crate::handlers::blocks::types::{
     BlockQueryParams, BlockResponse, GetBlockError, has_decode_errors,
 };
 use crate::state::AppState;
+use crate::utils;
 use axum::{
     Json,
     extract::State,
@@ -23,8 +24,6 @@ use axum::{
 };
 use futures::stream::{self, StreamExt, TryStreamExt};
 use serde::Deserialize;
-use std::sync::Arc;
-use subxt::{OnlineClient, SubstrateConfig};
 
 /// Query parameters for GET /rc/blocks endpoint
 #[derive(Debug, Deserialize)]
@@ -133,7 +132,6 @@ pub async fn get_rc_blocks(
 
                 build_rc_block_response(
                     &state,
-                    &relay_client,
                     &relay_chain_info,
                     &block_hash,
                     number,
@@ -152,10 +150,8 @@ pub async fn get_rc_blocks(
 }
 
 /// Build a BlockResponse for a Relay Chain block
-#[allow(clippy::too_many_arguments)]
 async fn build_rc_block_response(
     state: &AppState,
-    relay_client: &Arc<OnlineClient<SubstrateConfig>>,
     relay_chain_info: &crate::state::ChainInfo,
     block_hash: &str,
     block_number: u64,
@@ -180,9 +176,26 @@ async fn build_rc_block_response(
     let author_id =
         extract_author_with_prefix(client_at_block, &logs, ss58_prefix, block_number).await;
 
+    // The runtime that executed this block, which for a runtime upgrade is not the one
+    // at its own hash. It is a client at the parent, so fees are queried through it too.
+    let client_at_parent =
+        utils::client_at_executing_runtime(client_at_block, header.parent_hash).await?;
+    let executing_metadata = client_at_parent.metadata();
+
     let (extrinsics_result, events_result) = tokio::join!(
-        extract_extrinsics_with_prefix(ss58_prefix, &relay_rpc, client_at_block, block_number),
-        fetch_block_events_with_prefix(ss58_prefix, client_at_block, block_number),
+        extract_extrinsics_with_prefix(
+            ss58_prefix,
+            &relay_rpc,
+            client_at_block,
+            &executing_metadata,
+            block_number
+        ),
+        fetch_block_events_with_prefix(
+            ss58_prefix,
+            client_at_block,
+            &executing_metadata,
+            block_number
+        ),
     );
 
     let extrinsics = extrinsics_result?;
@@ -212,8 +225,7 @@ async fn build_rc_block_response(
             .collect();
 
         if !fee_indices.is_empty() {
-            let spec_version = client_at_block.spec_version();
-            let client_at_parent = relay_client.at_block(header.parent_hash).await?;
+            let spec_version = client_at_parent.spec_version();
 
             let fee_futures: Vec<_> = fee_indices
                 .iter()
@@ -240,21 +252,19 @@ async fn build_rc_block_response(
     }
 
     if params.event_docs || params.extrinsic_docs {
-        let metadata = client_at_block.metadata();
-
         if params.event_docs {
-            add_docs_to_events(&mut on_initialize.events, &metadata);
-            add_docs_to_events(&mut after_extrinsics.events, &metadata);
-            add_docs_to_events(&mut on_finalize.events, &metadata);
+            add_docs_to_events(&mut on_initialize.events, &executing_metadata);
+            add_docs_to_events(&mut after_extrinsics.events, &executing_metadata);
+            add_docs_to_events(&mut on_finalize.events, &executing_metadata);
 
             for extrinsic in extrinsics_with_events.iter_mut() {
-                add_docs_to_events(&mut extrinsic.events, &metadata);
+                add_docs_to_events(&mut extrinsic.events, &executing_metadata);
             }
         }
 
         if params.extrinsic_docs {
             for extrinsic in extrinsics_with_events.iter_mut() {
-                add_docs_to_extrinsic(extrinsic, &metadata);
+                add_docs_to_extrinsic(extrinsic, &executing_metadata);
             }
         }
     }

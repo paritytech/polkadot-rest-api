@@ -81,9 +81,26 @@ pub async fn get_rc_extrinsic(
         .await
         .map_err(GetBlockError::BlockHeaderFailed)?;
 
+    // The runtime that executed this block, which for a runtime upgrade is not the one
+    // at its own hash. It is a client at the parent, so fees are queried through it too.
+    let client_at_parent =
+        utils::client_at_executing_runtime(&client_at_block, header.parent_hash).await?;
+    let executing_metadata = client_at_parent.metadata();
+
     let (extrinsics_result, events_result) = tokio::join!(
-        extract_extrinsics_with_prefix(ss58_prefix, &relay_rpc, &client_at_block, block_number),
-        fetch_block_events_with_prefix(ss58_prefix, &client_at_block, block_number),
+        extract_extrinsics_with_prefix(
+            ss58_prefix,
+            &relay_rpc,
+            &client_at_block,
+            &executing_metadata,
+            block_number
+        ),
+        fetch_block_events_with_prefix(
+            ss58_prefix,
+            &client_at_block,
+            &executing_metadata,
+            block_number
+        ),
     );
 
     let extrinsics = extrinsics_result?;
@@ -112,8 +129,7 @@ pub async fn get_rc_extrinsic(
         .ok_or(GetBlockError::ExtrinsicIndexNotFound)?;
 
     if !params.no_fees && extrinsic.signature.is_some() && extrinsic.pays_fee == Some(true) {
-        let spec_version = client_at_block.spec_version();
-        let client_at_parent = relay_client.at_block(header.parent_hash).await?;
+        let spec_version = client_at_parent.spec_version();
 
         let fee_info = extract_fee_info_for_extrinsic(
             &state,
@@ -130,14 +146,12 @@ pub async fn get_rc_extrinsic(
     }
 
     if params.event_docs || params.extrinsic_docs {
-        let metadata = client_at_block.metadata();
-
         if params.event_docs {
-            add_docs_to_events(&mut extrinsic.events, &metadata);
+            add_docs_to_events(&mut extrinsic.events, &executing_metadata);
         }
 
         if params.extrinsic_docs {
-            add_docs_to_extrinsic(&mut extrinsic, &metadata);
+            add_docs_to_extrinsic(&mut extrinsic, &executing_metadata);
         }
     }
 

@@ -211,6 +211,47 @@ pub fn mock_rpc_client_builder_with_metadata(
         })
 }
 
+/// Build a mock RPC client whose block [`TEST_BLOCK_HASH`] enacts a runtime upgrade.
+///
+/// The state of its parent, [`TEST_GENESIS_HASH`], holds [`ASSET_HUB_METADATA`], which is
+/// what executed the block. The state of the block itself already holds
+/// [`ASSET_HUB_METADATA_V16`]. `System.CodeUpdated` gained a `hash` field between the two.
+pub fn mock_runtime_upgrade_rpc_client_builder() -> MockRpcClientBuilder {
+    let respond = |metadata: &'static [u8], spec_version: u32, versions: Vec<u32>| {
+        (
+            encode_core_version_response_for(spec_version),
+            encode_metadata_response(metadata),
+            encode_metadata_at_version_response(metadata),
+            versions.encode(),
+        )
+    };
+    let old = respond(ASSET_HUB_METADATA, TEST_SPEC_VERSION, vec![]);
+    let new = respond(ASSET_HUB_METADATA_V16, TEST_SPEC_VERSION_V16, vec![16]);
+
+    mock_rpc_client_builder().method_handler("state_call", move |params: Option<Box<RawValue>>| {
+        let params: Vec<String> = params
+            .and_then(|p| serde_json::from_str(p.get()).ok())
+            .expect("state_call params are [method, data, block hash]");
+        let (core_version, metadata, metadata_at_version, versions) =
+            if params[2] == TEST_GENESIS_HASH {
+                old.clone()
+            } else {
+                new.clone()
+            };
+
+        async move {
+            let response = match params[0].as_str() {
+                "Core_version" => core_version,
+                "Metadata_metadata_versions" => versions,
+                "Metadata_metadata_at_version" => metadata_at_version,
+                "Metadata_metadata" => metadata,
+                other => panic!("unexpected runtime call {other}"),
+            };
+            MockJson(format!("0x{}", hex::encode(response)))
+        }
+    })
+}
+
 /// Create a pre-configured MockRpcClient suitable for most tests.
 pub fn create_mock_rpc_client() -> MockRpcClient {
     mock_rpc_client_builder().build()
