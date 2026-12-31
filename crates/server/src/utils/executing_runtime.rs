@@ -11,6 +11,8 @@
 //!
 //! The runtime that executed block `n` is therefore the one in the state of its parent.
 
+#![allow(clippy::result_large_err)]
+
 use subxt::error::{BlockError, EventsError, OnlineClientAtBlockError};
 use subxt::events::Events;
 use subxt::utils::H256;
