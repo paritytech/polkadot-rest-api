@@ -173,7 +173,7 @@ pub async fn get_blocks_head_header(
     let (block_hash, block_number, header) = if params.finalized {
         let client_at_block = retry_block_header_not_found(|| state.client.at_current_block())
             .await
-            .map_err(|e| GetBlockHeadHeaderError::ClientAtBlockFailed(Box::new(e)))?;
+            .map_err(GetBlockHeadHeaderError::ClientAtBlockFailed)?;
 
         let header = client_at_block
             .block_header()
@@ -230,7 +230,9 @@ pub async fn get_blocks_head_header(
 /// resolved head block yet. This happens when the tip moves between resolving
 /// the head hash and fetching its header, or when the request lands on a
 /// lagging node behind a load balanced endpoint.
-async fn retry_block_header_not_found<T, F, Fut>(mut op: F) -> Result<T, OnlineClientAtBlockError>
+async fn retry_block_header_not_found<T, F, Fut>(
+    mut op: F,
+) -> Result<T, Box<OnlineClientAtBlockError>>
 where
     F: FnMut() -> Fut,
     Fut: std::future::Future<Output = Result<T, OnlineClientAtBlockError>>,
@@ -239,6 +241,7 @@ where
         Err(OnlineClientAtBlockError::BlockHeaderNotFound { .. }) => op().await,
         result => result,
     }
+    .map_err(Box::new)
 }
 
 async fn handle_use_rc_block(
@@ -256,7 +259,7 @@ async fn handle_use_rc_block(
     let rc_client_at_block = if params.finalized {
         retry_block_header_not_found(|| relay_client.at_current_block())
             .await
-            .map_err(|e| GetBlockHeadHeaderError::ClientAtBlockFailed(Box::new(e)))?
+            .map_err(GetBlockHeadHeaderError::ClientAtBlockFailed)?
     } else {
         let best_hash = relay_rpc
             .chain_get_block_hash(None)
@@ -266,7 +269,9 @@ async fn handle_use_rc_block(
                 GetBlockHeadHeaderError::HeaderFieldMissing("best block hash".to_string())
             })?;
 
-        retry_block_header_not_found(|| relay_client.at_block(best_hash)).await?
+        retry_block_header_not_found(|| relay_client.at_block(best_hash))
+            .await
+            .map_err(|e| GetBlockHeadHeaderError::from(*e))?
     };
 
     let ah_blocks = find_ah_blocks_in_rc_block_at(&rc_client_at_block)
